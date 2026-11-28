@@ -63,6 +63,10 @@ var zoomStepPct: Int = UserDefaults.standard.object(forKey: "zoomStepPct") as? I
 var touchIgnoreTyping: Bool = UserDefaults.standard.object(forKey: "touchIgnoreTyping") as? Bool ?? true {
     didSet { UserDefaults.standard.set(touchIgnoreTyping, forKey: "touchIgnoreTyping") }
 }
+/// Install new releases from GitHub by itself (otherwise only offer them in the menu)
+var autoUpdate: Bool = UserDefaults.standard.object(forKey: "autoUpdate") as? Bool ?? true {
+    didSet { UserDefaults.standard.set(autoUpdate, forKey: "autoUpdate") }
+}
 var lastKeyTime: TimeInterval = 0        // system uptime of the last key press
 var touchLastCount = 0                   // fingers on the trackpad in the previous frame
 var zoomAccum: CGFloat = 0               // accumulated pinch scale since the last zoom tick
@@ -580,12 +584,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var retryTimer: Timer?
     private var settings: SettingsWindow?
     private var enabledItem: NSMenuItem!
+    private var updateItem: NSMenuItem!
+    private var autoUpdateItem: NSMenuItem!
     private var zoomMonitor: Any?
+    private var updateTimer: Timer?
+    private var updater: Updater!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem.button?.title = "⌨︎"
 
+        updater = Updater(autoInstall: { autoUpdate }, quit: { NSApp.terminate(nil) })
+        updater.onChange = { [weak self] in self?.refreshUpdateItem() }
+
         let menu = NSMenu()
+        menu.autoenablesItems = false
         enabledItem = NSMenuItem(title: "Вибрация включена", action: #selector(toggleEnabled), keyEquivalent: "")
         enabledItem.target = self
         enabledItem.state = appEnabled ? .on : .off
@@ -609,8 +621,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         menu.addItem(.separator())
+        updateItem = NSMenuItem(title: "", action: #selector(updateAction), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
+        autoUpdateItem = NSMenuItem(title: "Обновлять автоматически", action: #selector(toggleAutoUpdate), keyEquivalent: "")
+        autoUpdateItem.target = self
+        autoUpdateItem.state = autoUpdate ? .on : .off
+        menu.addItem(autoUpdateItem)
+        refreshUpdateItem()
+
+        menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Выйти", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
+
+        // Look for a new release shortly after launch and then every 6 hours
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.updater.check() }
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
+            self?.updater.check()
+        }
 
         // Pinch-to-zoom events from every app (gesture events don't need Input Monitoring)
         zoomMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.magnify, .smartMagnify]) { handleZoom($0) }
@@ -632,6 +660,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleEnabled() {
         appEnabled.toggle()
         enabledItem.state = appEnabled ? .on : .off
+    }
+
+    @objc private func updateAction() {
+        if case .available = updater.state { updater.install() } else { updater.check() }
+    }
+
+    @objc private func toggleAutoUpdate() {
+        autoUpdate.toggle()
+        autoUpdateItem.state = autoUpdate ? .on : .off
+    }
+
+    private func refreshUpdateItem() {
+        let v = updater.currentVersion
+        var title = "Проверить обновления…"
+        var enabled = true
+        switch updater.state {
+        case .idle:               title = "Версия \(v) — проверить обновления…"
+        case .checking:           title = "Проверяю обновления…"; enabled = false
+        case .upToDate:           title = "Версия \(v) — обновлений нет"
+        case .available(let n):   title = "Установить обновление \(n)…"
+        case .working(let n):     title = "Устанавливаю обновление \(n)…"; enabled = false
+        case .failed(let m):      title = "Обновление: \(m) — повторить"
+        case .disabled(let m):    title = "Обновления отключены: \(m)"; enabled = false
+        }
+        updateItem.title = title
+        updateItem.isEnabled = enabled
     }
 
     @objc private func openSettings() {

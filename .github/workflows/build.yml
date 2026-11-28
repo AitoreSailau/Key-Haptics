@@ -16,8 +16,44 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The self-updater only trusts builds signed with the same certificate as the installed app.
+      # The certificate lives in the repository secrets and is never used for pull request builds.
+      - name: Import signing certificate
+        if: github.event_name != 'pull_request'
+        env:
+          CERT_P12: ${{ secrets.CODESIGN_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.CODESIGN_P12_PASSWORD }}
+        run: |
+          if [ -z "$CERT_P12" ]; then
+            echo "::warning::No signing certificate configured - building ad-hoc, auto-update will be disabled"
+            exit 0
+          fi
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          KC_PASS="$(uuidgen)"
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security import "$RUNNER_TEMP/signing.p12" -k "$KC" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/signing.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC" > /dev/null
+          # A self-signed certificate has to be trusted for code signing, or codesign won't offer it as an identity.
+          # This only affects the throwaway CI runner.
+          security find-certificate -a -p "$KC" > "$RUNNER_TEMP/signing-cert.pem"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/signing-cert.pem"
+          IDENTITY="$(security find-identity -p codesigning "$KC" | grep -Eo '[0-9A-F]{40}' | head -1)"
+          # codesign only finds the identity when its keychain is in the search list
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          if [ -z "$IDENTITY" ]; then echo "::error::signing identity not found in the certificate"; exit 1; fi
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "KEYCHAIN=$KC" >> "$GITHUB_ENV"
+
       - name: Build universal app
-        run: bash build.sh
+        run: |
+          # A tag like v1.2 sets the version of the app to 1.2
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then export VERSION="${GITHUB_REF_NAME#v}"; fi
+          export BUILD_NUMBER="$GITHUB_RUN_NUMBER"
+          bash build.sh
 
       - name: Zip
         run: ditto -c -k --keepParent build/KeyHaptics.app KeyHaptics.zip

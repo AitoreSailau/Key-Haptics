@@ -10,6 +10,7 @@ A tiny macOS menu bar app that makes your MacBook trackpad vibrate while you typ
 - **Switching tabs** – feedback on `⌘⇧[` `⌘⇧]`, `⌃Tab`, `⌃PgUp/PgDn`, `⌘⌥←/→`, `⌘1…⌘9` (browsers, Finder, Terminal, editors)
 - Keyboard backlight goes off instantly on Enter/Space and fades back in smoothly
 - Everything is configurable in **⌨︎ → Settings…** (effect, strength, pulse count, gap, fade length, backlight, zoom step, per-feature on/off)
+- **Updates itself** – checks GitHub Releases at launch and every 6 hours, installs a newer build and relaunches (switch off with **⌨︎ → Update automatically**)
 
 > MacBooks have no vibrating keyboard – the feedback comes from the trackpad's Taptic Engine.
 
@@ -23,13 +24,25 @@ A tiny macOS menu bar app that makes your MacBook trackpad vibrate while you typ
 
 Requires macOS 12+ and a MacBook with a Force Touch trackpad (2015 or newer).
 
+From the first release that has the updater (1.2) on, new versions install themselves. The app has to live somewhere you can write to (`/Applications` is fine) and must not be run straight from the downloaded zip.
+
 ## Build
 
 ```bash
-./build.sh          # universal app in ./build/KeyHaptics.app
+./build.sh          # universal app in ./build/KeyHaptics.app (ad-hoc signed: no self-update)
 ```
 
-Needs Xcode Command Line Tools (`xcode-select --install`). Pushing a tag like `v1.0` builds the app on GitHub Actions and attaches `KeyHaptics.zip` to a release.
+Needs Xcode Command Line Tools (`xcode-select --install`).
+
+### Releasing a new version
+
+Push a tag: `git tag v1.3 && git push origin v1.3`. GitHub Actions builds the app, sets its version to `1.3`, signs it and attaches `KeyHaptics.zip` to a release. Running copies pick it up on their next check.
+
+### Signing and the updater
+
+The updater installs a downloaded app only if it is signed with the **same certificate** as the running one, so a swapped or tampered zip is rejected. For that, releases are signed with a self-signed certificate stored in the repository secrets `CODESIGN_P12_BASE64` and `CODESIGN_P12_PASSWORD` (a PKCS#12 file and its password). Builds signed ad-hoc (local `./build.sh`, pull requests) can't update themselves, and macOS asks for Input Monitoring again whenever the signature changes. To sign a local build with the same certificate set `SIGN_IDENTITY` (and `KEYCHAIN`) before running `./build.sh`.
+
+If the certificate is ever replaced, installed copies refuse the new builds: install that one version by hand, once.
 
 ## How it works / caveats
 
@@ -41,7 +54,7 @@ Needs Xcode Command Line Tools (`xcode-select --install`). Pushing a tag like `v
 
 ## По-русски
 
-Menu bar приложение для Mac: при печати трекпад вибрирует (Enter — длинная затухающая вибрация, пробел — серия быстрых), а подсветка клавиатуры на Enter/пробел мгновенно гаснет и плавно загорается. Также есть вибрация при касании трекпада, при зуме щипком и при переключении вкладок (⌘⇧[ ⌘⇧], ⌃Tab, ⌘1…9 и т. д.). Всё настраивается в меню ⌨︎ → «Настройки…». Установка: скачай `KeyHaptics.zip` из Releases, открой правым кликом → «Открыть» и дай доступ Input Monitoring.
+Menu bar приложение для Mac: при печати трекпад вибрирует (Enter — длинная затухающая вибрация, пробел — серия быстрых), а подсветка клавиатуры на Enter/пробел мгновенно гаснет и плавно загорается. Также есть вибрация при касании трекпада, при зуме щипком и при переключении вкладок (⌘⇧[ ⌘⇧], ⌃Tab, ⌘1…9 и т. д.). Всё настраивается в меню ⌨︎ → «Настройки…». Приложение само обновляется: раз в 6 часов проверяет Releases на GitHub и ставит новую сборку, если она подписана тем же сертификатом (выпуск версии: `git tag v1.3 && git push origin v1.3`). Установка: скачай `KeyHaptics.zip` из Releases, открой правым кликом → «Открыть» и дай доступ Input Monitoring.
 
 ## License
 
