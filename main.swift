@@ -53,7 +53,7 @@ let otherP = Profile(key: "other", effect: .single, level: 1, count: 1, gapMs: 5
 // Trackpad / system feedback
 let touchP = Profile(key: "touch", effect: .single, level: 1, count: 1, gapMs: 55, fadeMs: 300, light: false)  // finger touches the trackpad
 let zoomP  = Profile(key: "zoom",  effect: .single, level: 1, count: 1, gapMs: 55, fadeMs: 300, light: false)  // pinch-to-zoom ticks
-let tabP   = Profile(key: "tab",   effect: .single, level: 3, count: 2, gapMs: 55, fadeMs: 400, light: false)  // switching tabs
+let swipeP = Profile(key: "swipe", effect: .single, level: 3, count: 2, gapMs: 55, fadeMs: 400, light: false)  // multi-finger swipe
 
 /// A zoom tick is played every time the pinch changes the scale by this many percent
 var zoomStepPct: Int = UserDefaults.standard.object(forKey: "zoomStepPct") as? Int ?? 5 {
@@ -63,12 +63,24 @@ var zoomStepPct: Int = UserDefaults.standard.object(forKey: "zoomStepPct") as? I
 var touchIgnoreTyping: Bool = UserDefaults.standard.object(forKey: "touchIgnoreTyping") as? Bool ?? true {
     didSet { UserDefaults.standard.set(touchIgnoreTyping, forKey: "touchIgnoreTyping") }
 }
+/// A swipe is recognised once the fingers have moved this far, in percent of the trackpad size
+var swipeThresholdPct: Int = UserDefaults.standard.object(forKey: "swipeThresholdPct") as? Int ?? 8 {
+    didSet { UserDefaults.standard.set(swipeThresholdPct, forKey: "swipeThresholdPct") }
+}
+/// Which swipes count: 0 = three fingers, 1 = four fingers, 2 = three or four (a thumb often makes it four)
+var swipeFingerMode: Int = UserDefaults.standard.object(forKey: "swipeFingerMode") as? Int ?? 2 {
+    didSet { UserDefaults.standard.set(swipeFingerMode, forKey: "swipeFingerMode") }
+}
 /// Install new releases from GitHub by itself (otherwise only offer them in the menu)
 var autoUpdate: Bool = UserDefaults.standard.object(forKey: "autoUpdate") as? Bool ?? true {
     didSet { UserDefaults.standard.set(autoUpdate, forKey: "autoUpdate") }
 }
 var lastKeyTime: TimeInterval = 0        // system uptime of the last key press
 var touchLastCount = 0                   // fingers on the trackpad in the previous frame
+var swipeFingers = 0                     // finger count of the swipe being tracked (0 = none)
+var swipeStartX: Float = 0, swipeStartY: Float = 0
+var swipeFired = false                   // this swipe has already been announced
+var swipeLostAt: TimeInterval = 0        // since when the swipe's finger count has been wrong (0 = it is right)
 var zoomAccum: CGFloat = 0               // accumulated pinch scale since the last zoom tick
 var lastTouchHaptic: TimeInterval = 0
 
@@ -84,26 +96,85 @@ var appEnabled: Bool = UserDefaults.standard.object(forKey: "enabled") as? Bool 
 typealias MTContactCallback = @convention(c) (UnsafeRawPointer?, UnsafeMutableRawPointer?, Int32, Double, Int32) -> Int32
 
 /// Called by MultitouchSupport on its own thread for every frame of finger data.
-/// `data` is an array of MTTouch structs (96 bytes each); the touch state is a 32-bit int at offset 20:
-/// 0 not tracking, 1 start in range, 2 hover, 3 make touch, 4 touching, 5 break touch, 6 linger, 7 out of range.
+/// `data` is an array of MTTouch structs (96 bytes each). Per finger: the touch state is a 32-bit int at
+/// offset 20 (0 not tracking, 1 start in range, 2 hover, 3 make touch, 4 touching, 5 break touch,
+/// 6 linger, 7 out of range) and the normalised position (0...1 across the pad) are two floats at offset 32.
 let touchCallback: MTContactCallback = { _, data, count, _, _ in
     var touching = Int(max(count, 0))
+    var centerX: Float = 0, centerY: Float = 0
+    var hasCenter = false
     if let data = data, count > 0 {
         var contact = 0
+        var sumX: Float = 0, sumY: Float = 0
         var layoutOK = true
         for i in 0..<Int(count) {
-            let state = data.load(fromByteOffset: i * 96 + 20, as: Int32.self)
+            let base = i * 96
+            let state = data.load(fromByteOffset: base + 20, as: Int32.self)
             if state < 0 || state > 7 { layoutOK = false; break }
-            if state == 3 || state == 4 { contact += 1 }
+            if state == 3 || state == 4 {
+                contact += 1
+                sumX += data.load(fromByteOffset: base + 32, as: Float.self)
+                sumY += data.load(fromByteOffset: base + 36, as: Float.self)
+            }
         }
-        // If the struct layout ever changes, fall back to the plain finger count
-        if layoutOK { touching = contact }
+        // If the struct layout ever changes, fall back to the plain finger count (and no swipes)
+        if layoutOK {
+            touching = contact
+            if contact > 0 {
+                centerX = sumX / Float(contact)
+                centerY = sumY / Float(contact)
+                hasCenter = centerX > -0.5 && centerX < 1.5 && centerY > -0.5 && centerY < 1.5   // false for NaN too
+            }
+        }
     }
     if touching > 0 && touchLastCount == 0 {
         DispatchQueue.main.async { handleTouchDown() }
     }
     touchLastCount = touching
+    trackSwipe(fingers: touching, x: centerX, y: centerY, valid: hasCenter)
     return 0
+}
+
+/// Watches the centre of the fingers while 3 (or 4) are down and announces the swipe once it has
+/// travelled far enough. Real fingers flicker (one lifts for a frame, a thumb joins), so the gesture is
+/// only dropped after a short pause. Runs on the MultitouchSupport thread.
+func trackSwipe(fingers: Int, x: Float, y: Float, valid: Bool) {
+    let wanted: Bool
+    switch swipeFingerMode {
+    case 1:  wanted = fingers == 4
+    case 2:  wanted = fingers == 3 || fingers == 4
+    default: wanted = fingers == 3
+    }
+    let now = ProcessInfo.processInfo.systemUptime
+    guard wanted, valid else {
+        guard swipeFingers != 0 else { return }
+        if fingers <= 1 || fingers >= 5 {            // the hand has left: the next swipe is a new one
+            swipeFingers = 0; swipeFired = false; swipeLostAt = 0
+        } else if swipeLostAt == 0 {
+            swipeLostAt = now
+        } else if now - swipeLostAt > 0.15 {
+            swipeFingers = 0; swipeFired = false; swipeLostAt = 0
+        }
+        return
+    }
+    swipeLostAt = 0
+    if swipeFingers == 0 {                           // a new gesture: start measuring here
+        swipeFingers = fingers
+        swipeStartX = x; swipeStartY = y
+        swipeFired = false
+        return
+    }
+    if swipeFingers != fingers {                     // a finger joined or left: the centre jumps, measure from here
+        swipeFingers = fingers
+        swipeStartX = x; swipeStartY = y
+        return
+    }
+    if swipeFired { return }
+    let dx = x - swipeStartX, dy = y - swipeStartY
+    if (dx * dx + dy * dy).squareRoot() >= Float(max(swipeThresholdPct, 1)) / 100 {
+        swipeFired = true
+        DispatchQueue.main.async { handleSwipe() }
+    }
 }
 
 // MARK: - Trackpad haptics (private MultitouchSupport + public fallback)
@@ -322,22 +393,10 @@ func handleZoom(_ e: NSEvent) {
     }
 }
 
-/// Browser / Finder / Terminal tab switching shortcuts (key codes are physical keys, so any layout works)
-func isTabSwitch(_ code: Int64, _ flags: CGEventFlags) -> Bool {
-    let cmd = flags.contains(.maskCommand), ctrl = flags.contains(.maskControl)
-    let alt = flags.contains(.maskAlternate), shift = flags.contains(.maskShift)
-    switch code {
-    case 48, 116, 121:                      // ⌃Tab, ⌃⇧Tab, ⌃PageUp, ⌃PageDown
-        return ctrl && !cmd && !alt
-    case 30, 33:                            // ⌘⇧]  ⌘⇧[
-        return cmd && shift && !ctrl && !alt
-    case 123, 124:                          // ⌘⌥←  ⌘⌥→
-        return cmd && alt && !ctrl && !shift
-    case 18, 19, 20, 21, 23, 22, 26, 28, 25: // ⌘1 … ⌘9
-        return cmd && !shift && !ctrl && !alt
-    default:
-        return false
-    }
+/// A multi-finger swipe has just been recognised (main thread)
+func handleSwipe() {
+    guard appEnabled else { return }
+    trigger(swipeP)
 }
 
 let tapCallback: CGEventTapCallBack = { _, type, event, _ in
@@ -346,15 +405,8 @@ let tapCallback: CGEventTapCallBack = { _, type, event, _ in
         if let t = tapRef { CGEvent.tapEnable(tap: t, enable: true) }
     case .keyDown:
         lastKeyTime = ProcessInfo.processInfo.systemUptime
-        guard appEnabled else { break }
-        let code = event.getIntegerValueField(.keyboardEventKeycode)
-        // Tab switching may repeat while the keys are held: every repeat really changes the tab
-        if (tabP.effect != .off || tabP.light) && isTabSwitch(code, event.flags) {
-            trigger(tabP)
-            break
-        }
-        guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { break }
-        switch code {
+        guard appEnabled, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { break }
+        switch event.getIntegerValueField(.keyboardEventKeycode) {
         case 36, 76: trigger(enterP)           // Return and keypad Enter
         case 49: trigger(spaceP)               // Space
         default:
@@ -553,15 +605,23 @@ final class SettingsWindow {
                           extra: [labelRow("Щелчок каждые", slider(2, 20, zoomStepPct, unit: " %") { zoomStepPct = $0 })])
         ])
 
-        // Tab 4: tab switching – full set of effects
-        let tabs = page([
-            section("Переключение вкладок", tabP,
-                    note: "⌘⇧[  ⌘⇧]  ·  ⌃Tab  ·  ⌃PgUp / ⌃PgDn  ·  ⌘⌥← / ⌘⌥→  ·  ⌘1…⌘9")
+        // Tab 4: multi-finger swipe – full set of effects
+        let fingers = NSPopUpButton(frame: .zero, pullsDown: false)
+        fingers.addItems(withTitles: ["3 пальца", "4 пальца", "3 или 4 пальца"])
+        fingers.selectItem(at: min(max(swipeFingerMode, 0), 2))
+        bind(fingers) { swipeFingerMode = fingers.indexOfSelectedItem }
+
+        let swipe = page([
+            section("Свайп несколькими пальцами", swipeP,
+                    note: "Вибрация, когда вы проводите пальцами по трекпаду"),
+            separator(),
+            labelRow("Сколько пальцев", fingers),
+            labelRow("Порог движения", slider(3, 30, swipeThresholdPct, unit: " %") { swipeThresholdPct = $0 })
         ])
 
         let tabView = NSTabView()
         let pages: [(String, (view: NSView, size: NSSize))] = [
-            ("Enter и пробел", keys), ("Клавиши", others), ("Трекпад", pad), ("Вкладки", tabs)
+            ("Enter и пробел", keys), ("Клавиши", others), ("Трекпад", pad), ("Свайп", swipe)
         ]
         for (title, p) in pages {
             let item = NSTabViewItem(identifier: title)
@@ -584,6 +644,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var retryTimer: Timer?
     private var settings: SettingsWindow?
     private var enabledItem: NSMenuItem!
+    private var keysItem: NSMenuItem!
+    private var inputMonitoringItem: NSMenuItem!
     private var updateItem: NSMenuItem!
     private var autoUpdateItem: NSMenuItem!
     private var zoomMonitor: Any?
@@ -608,6 +670,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(s)
 
         menu.addItem(.separator())
+        if Bundle.main.bundlePath.contains("/AppTranslocation/") {
+            let w = NSMenuItem(title: "⚠︎ Запущено из «Загрузок» — перенесите в «Программы»", action: nil, keyEquivalent: "")
+            w.isEnabled = false
+            menu.addItem(w)
+        }
+        keysItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        keysItem.isEnabled = false
+        menu.addItem(keysItem)
+        inputMonitoringItem = NSMenuItem(title: "Открыть настройки Input Monitoring…", action: #selector(openInputMonitoring), keyEquivalent: "")
+        inputMonitoringItem.target = self
+        menu.addItem(inputMonitoringItem)
         let info = [
             haptics.hasPrivateActuator ? "Вибрация: прямой доступ к трекпаду"
                                        : "Вибрация: fallback (только при касании трекпада)",
@@ -619,6 +692,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             i.isEnabled = false
             menu.addItem(i)
         }
+        refreshKeysItem()
 
         menu.addItem(.separator())
         updateItem = NSMenuItem(title: "", action: #selector(updateAction), keyEquivalent: "")
@@ -644,13 +718,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         zoomMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.magnify, .smartMagnify]) { handleZoom($0) }
 
         startTap()
+        refreshKeysItem()
         if tapRef == nil {
             CGRequestListenEventAccess()
             retryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] t in
                 self?.startTap()
-                if tapRef != nil { t.invalidate() }
+                guard tapRef != nil else { return }
+                t.invalidate()
+                self?.refreshKeysItem()
+                // Input Monitoring granted while the app was running: key events only reach a fresh process
+                self?.relaunch()
             }
         }
+    }
+
+    private func refreshKeysItem() {
+        let ok = tapRef != nil
+        keysItem.title = ok ? "Клавиши: слежение работает" : "Клавиши: нет доступа Input Monitoring"
+        inputMonitoringItem.isHidden = ok
+    }
+
+    @objc private func openInputMonitoring() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Starts a fresh copy of this app and quits (not possible from a translocated or unbundled copy)
+    private func relaunch() {
+        let path = Bundle.main.bundlePath
+        guard path.hasSuffix(".app"), !path.contains("/AppTranslocation/") else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "sleep 1; open \"$0\"", path]
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return }
+        NSApp.terminate(nil)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

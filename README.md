@@ -7,7 +7,7 @@ A tiny macOS menu bar app that makes your MacBook trackpad vibrate while you typ
 - **Other keys** – optional light click
 - **Touching the trackpad** – a light click the moment a finger lands (ignored right after a key press, so resting palms don't buzz)
 - **Pinch-to-zoom** – a click every few percent of zoom (and on two-finger double-tap smart zoom)
-- **Switching tabs** – feedback on `⌘⇧[` `⌘⇧]`, `⌃Tab`, `⌃PgUp/PgDn`, `⌘⌥←/→`, `⌘1…⌘9` (browsers, Finder, Terminal, editors)
+- **Three-finger swipe** – a click (or any effect) once the fingers have travelled a few percent of the trackpad, in any direction; works whatever the system does with the gesture (Spaces, full-screen apps, Mission Control). Three, four, or both finger counts, and the threshold are configurable
 - Keyboard backlight goes off instantly on Enter/Space and fades back in smoothly
 - Everything is configurable in **⌨︎ → Settings…** (effect, strength, pulse count, gap, fade length, backlight, zoom step, per-feature on/off)
 - **Updates itself** – checks GitHub Releases at launch and every 6 hours, installs a newer build and relaunches (switch off with **⌨︎ → Update automatically**)
@@ -36,7 +36,7 @@ Needs Xcode Command Line Tools (`xcode-select --install`).
 
 ### Releasing a new version
 
-Push a tag: `git tag v1.3 && git push origin v1.3`. GitHub Actions builds the app, sets its version to `1.3`, signs it and attaches `KeyHaptics.zip` to a release. Running copies pick it up on their next check.
+Push a tag: `git tag v1.4 && git push origin v1.4`. GitHub Actions builds the app, sets its version to `1.4`, signs it and attaches `KeyHaptics.zip` to a release. Running copies pick it up on their next check.
 
 ### Signing and the updater
 
@@ -48,13 +48,14 @@ If the certificate is ever replaced, installed copies refuse the new builds: ins
 
 - Key presses are observed with a listen-only `CGEventTap` (needs Input Monitoring). Nothing is logged or sent anywhere.
 - Haptics use the private `MultitouchSupport` framework, because the public `NSHapticFeedbackManager` only fires while a finger touches the trackpad. If the private call fails, the app falls back to the public API (the menu shows which mode is active).
-- Finger touches are detected through the same private `MultitouchSupport` framework (contact frames of the trackpad that owns the actuator). Pinch-to-zoom uses a global `NSEvent` monitor for magnify gestures. Tab switching is detected from the key shortcuts above, not from the app's actual tab state.
+- Finger touches are detected through the same private `MultitouchSupport` framework (contact frames of the trackpad that owns the actuator). Swipes are recognised from the same finger frames (the centre of 3 or 4 fingers moving far enough), not from what macOS does with the gesture. Pinch-to-zoom uses a global `NSEvent` monitor for magnify gestures.
+- If there is no vibration on keys, the menu shows **Keys: no Input Monitoring access** – grant it to KeyHaptics (and keep the app in `/Applications`, not in Downloads). Granting access while the app runs makes it restart itself.
 - Backlight uses the private `CoreBrightness` `KeyboardBrightnessClient`. It can break on any macOS update, and it will not work if the backlight is off.
 - Private APIs mean this app can't be shipped on the App Store.
 
 ## По-русски
 
-Menu bar приложение для Mac: при печати трекпад вибрирует (Enter — длинная затухающая вибрация, пробел — серия быстрых), а подсветка клавиатуры на Enter/пробел мгновенно гаснет и плавно загорается. Также есть вибрация при касании трекпада, при зуме щипком и при переключении вкладок (⌘⇧[ ⌘⇧], ⌃Tab, ⌘1…9 и т. д.). Всё настраивается в меню ⌨︎ → «Настройки…». Приложение само обновляется: раз в 6 часов проверяет Releases на GitHub и ставит новую сборку, если она подписана тем же сертификатом (выпуск версии: `git tag v1.3 && git push origin v1.3`). Установка: скачай `KeyHaptics.zip` из Releases, открой правым кликом → «Открыть» и дай доступ Input Monitoring.
+Menu bar приложение для Mac: при печати трекпад вибрирует (Enter — длинная затухающая вибрация, пробел — серия быстрых), а подсветка клавиатуры на Enter/пробел мгновенно гаснет и плавно загорается. Также есть вибрация при касании трекпада, при зуме щипком и при свайпе тремя пальцами. Всё настраивается в меню ⌨︎ → «Настройки…». Приложение само обновляется: раз в 6 часов проверяет Releases на GitHub и ставит новую сборку, если она подписана тем же сертификатом (выпуск версии: `git tag v1.4 && git push origin v1.4`). Установка: скачай `KeyHaptics.zip` из Releases, открой правым кликом → «Открыть» и дай доступ Input Monitoring.
 
 ## License
 
